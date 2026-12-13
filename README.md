@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="https://raw.githubusercontent.com/Brianlucca/cinesorte/dev/public/logo.png" alt="CineSorte" width="96" />
+
 # CineSorte Backend
 
 **The API and real-time infrastructure behind the CineSorte social entertainment platform.**
