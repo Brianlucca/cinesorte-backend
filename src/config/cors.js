@@ -8,7 +8,7 @@ const isExtensionApiRequest = (req) => {
   const method = req.method === "OPTIONS" ? req.headers["access-control-request-method"] : req.method;
   if (path === "/api/watch-progress/pairing/exchange" && method === "POST") return true;
   if (path === "/api/watch-progress" && ["PUT", "DELETE"].includes(method)) return true;
-  return path.startsWith("/api/watch-progress/token/") && ["GET", "DELETE"].includes(method);
+  return path.startsWith("/api/watch-progress/token/") && ["GET", "POST", "DELETE"].includes(method);
 };
 
 const corsOptions = (req, callback) => {
