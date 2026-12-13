@@ -6,6 +6,7 @@ const catchAsync = require("../../shared/utils/catchAsync");
 const logger = require("../../shared/utils/logger");
 const {
   get: getCache,
+  remember,
   rememberLocal,
   set: setCache,
   delLocal,
@@ -16,12 +17,20 @@ const {
   extensionStatusKey,
 } = require("../../shared/cache/cache.keys");
 const { getCachedAuthUser } = require("../users/userCache.service");
+const {
+  PROVIDER_ALIASES,
+  buildProgressIdentity,
+  providerMatches,
+  sameEpisode,
+} = require("./extensionFeatures");
 const sha256 = (value) =>
   crypto.createHash("sha256").update(value).digest("hex");
 const now = () => admin.firestore.Timestamp.now();
 const PRIVATE_CACHE_TTL_SECONDS = 300;
 const PRIVATE_LIST_CACHE_TTL_SECONDS = 3600;
 const MIN_PROGRESS_WRITE_INTERVAL_MS = 5 * 60 * 1000;
+const LIBRARY_PROVIDER_CACHE_TTL_SECONDS = 6 * 60 * 60;
+const LIBRARY_CANDIDATE_LIMIT = 40;
 
 const toMillis = (value) => {
   if (!value) return 0;
@@ -41,6 +50,35 @@ const serializeProgressData = (id, data) => {
 };
 
 const serializeProgress = (doc) => serializeProgressData(doc.id, doc.data());
+
+const listItemMediaType = (item = {}) =>
+  item.media_type === "tv" || item.mediaType === "tv" ? "tv" : "movie";
+
+async function mapWithConcurrency(items, concurrency, mapper) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < items.length) {
+      const index = cursor++;
+      results[index] = await mapper(items[index], index);
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, () => worker()),
+  );
+  return results;
+}
+
+async function getBrazilStreamingProviders(mediaType, id) {
+  return remember(
+    `extension:providers:${mediaType}:${id}`,
+    LIBRARY_PROVIDER_CACHE_TTL_SECONDS,
+    async () => {
+      const response = await tmdbApi.get(`/${mediaType}/${id}/watch/providers`);
+      return response.data?.results?.BR?.flatrate || [];
+    },
+  );
+}
 
 async function updateCachedProgressLists(userId, savedItem) {
   const serialized = serializeProgressData(savedItem.id, savedItem);
@@ -315,25 +353,48 @@ exports.upsertProgress = catchAsync(async (req, res, next) => {
   );
   if (!provider || !title || durationSeconds <= 0)
     return next(new AppError("Progresso incompleto.", 400));
-  const ref = db
+  const episodeMetadata = parseEpisodeMetadata(payload);
+  const progressCollection = db
     .collection("users")
     .doc(req.extensionUser.uid)
-    .collection("watchProgress")
-    .doc(sha256(`${provider}:${providerContentId || title.toLowerCase()}`));
+    .collection("watchProgress");
+  const canonicalId = sha256(
+    buildProgressIdentity({
+      provider,
+      providerContentId,
+      title,
+      ...episodeMetadata,
+    }),
+  );
+  const legacyId = sha256(`${provider}:${providerContentId || title.toLowerCase()}`);
+  const loadExisting = async (documentRef) =>
+    rememberLocal(
+      extensionProgressKey(req.extensionUser.uid, documentRef.id),
+      PRIVATE_CACHE_TTL_SECONDS,
+      async () => {
+        const snapshot = await documentRef.get();
+        return {
+          exists: snapshot.exists,
+          data: snapshot.exists ? snapshot.data() : null,
+        };
+      },
+    );
+  let ref = progressCollection.doc(canonicalId);
+  let existing = await loadExisting(ref);
+  if (!existing.exists && canonicalId !== legacyId) {
+    const legacyRef = progressCollection.doc(legacyId);
+    const legacyExisting = await loadExisting(legacyRef);
+    if (
+      legacyExisting.exists &&
+      sameEpisode(legacyExisting.data, episodeMetadata)
+    ) {
+      ref = legacyRef;
+      existing = legacyExisting;
+    }
+  }
   const progressCacheKey = extensionProgressKey(
     req.extensionUser.uid,
     ref.id,
-  );
-  const existing = await rememberLocal(
-    progressCacheKey,
-    PRIVATE_CACHE_TTL_SECONDS,
-    async () => {
-      const snapshot = await ref.get();
-      return {
-        exists: snapshot.exists,
-        data: snapshot.exists ? snapshot.data() : null,
-      };
-    },
   );
   const existingData = existing.exists ? existing.data : null;
   const looksLikeTechnicalReset =
@@ -348,7 +409,6 @@ exports.upsertProgress = catchAsync(async (req, res, next) => {
       completed: Boolean(existingData.completed),
     });
   }
-  const episodeMetadata = parseEpisodeMetadata(payload);
   const identityChanged =
     existingData &&
     (existingData.seasonNumber !== episodeMetadata.seasonNumber ||
@@ -475,6 +535,77 @@ exports.listExtensionProgress = catchAsync(async (req, res) => {
   res.json(items);
 });
 
+exports.listExtensionLibraryReminders = catchAsync(async (req, res, next) => {
+  const provider = String(req.query?.provider || "").trim().toLowerCase();
+  if (!Object.hasOwn(PROVIDER_ALIASES, provider))
+    return next(new AppError("Streaming inválido.", 400));
+  const resultLimit = Math.min(10, Math.max(1, Number(req.query?.limit) || 5));
+  if (!PROVIDER_ALIASES[provider].length)
+    return res.json({ provider, items: [], checked: 0 });
+
+  const snapshot = await db
+    .collection("users")
+    .doc(req.extensionUser.uid)
+    .collection("lists")
+    .get();
+  const candidatesById = new Map();
+  for (const listDocument of snapshot.docs) {
+    const list = listDocument.data() || {};
+    for (const item of Array.isArray(list.items) ? list.items : []) {
+      if (!item?.id) continue;
+      const mediaType = listItemMediaType(item);
+      const key = `${mediaType}:${item.id}`;
+      const existing = candidatesById.get(key);
+      if (existing) {
+        existing.listIds.push(listDocument.id);
+        existing.listNames.push(list.name || "Minha Lista");
+        continue;
+      }
+      candidatesById.set(key, {
+        id: item.id,
+        mediaType,
+        title: item.title || item.name || "Sem título",
+        posterPath: item.poster_path || item.posterPath || null,
+        backdropPath: item.backdrop_path || item.backdropPath || null,
+        listIds: [listDocument.id],
+        listNames: [list.name || "Minha Lista"],
+      });
+    }
+  }
+
+  const candidates = [...candidatesById.values()].slice(
+    0,
+    LIBRARY_CANDIDATE_LIMIT,
+  );
+  const checked = await mapWithConcurrency(candidates, 4, async (item) => {
+    try {
+      const providers = await getBrazilStreamingProviders(item.mediaType, item.id);
+      if (!providerMatches(provider, providers)) return null;
+      return {
+        ...item,
+        providers: providers.map((entry) => ({
+          id: entry.provider_id,
+          name: entry.provider_name,
+          logoPath: entry.logo_path || null,
+        })),
+      };
+    } catch (error) {
+      logger.warn("extension_library_provider_lookup_failed", {
+        uid: req.extensionUser.uid,
+        mediaId: item.id,
+        mediaType: item.mediaType,
+        message: error?.message || "unknown",
+      });
+      return null;
+    }
+  });
+  res.json({
+    provider,
+    items: checked.filter(Boolean).slice(0, resultLimit),
+    checked: candidates.length,
+  });
+});
+
 exports.getExtensionStatus = catchAsync(async (req, res) => {
   const status = await rememberLocal(
     extensionStatusKey(req.user.uid),
@@ -493,6 +624,7 @@ exports.getExtensionStatus = catchAsync(async (req, res) => {
 });
 
 exports.removeExtensionProgress = catchAsync(async (req, res, next) => {
+  const requestedId = String(req.body?.id || "").trim().toLowerCase();
   const provider = String(req.body?.provider || "").slice(0, 40);
   const providerContentId = String(req.body?.providerContentId || "").slice(
     0,
@@ -501,9 +633,22 @@ exports.removeExtensionProgress = catchAsync(async (req, res, next) => {
   const title = String(req.body?.title || "")
     .trim()
     .slice(0, 240);
-  if (!provider || (!providerContentId && !title))
+  if (
+    !/^[a-f0-9]{64}$/.test(requestedId) &&
+    (!provider || (!providerContentId && !title))
+  )
     return next(new AppError("Conteúdo inválido.", 400));
-  const id = sha256(`${provider}:${providerContentId || title.toLowerCase()}`);
+  const episodeMetadata = parseEpisodeMetadata(req.body || {});
+  const id = /^[a-f0-9]{64}$/.test(requestedId)
+    ? requestedId
+    : sha256(
+        buildProgressIdentity({
+          provider,
+          providerContentId,
+          title,
+          ...episodeMetadata,
+        }),
+      );
   await db
     .collection("users")
     .doc(req.extensionUser.uid)
