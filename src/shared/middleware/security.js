@@ -94,6 +94,14 @@ const authLimiter = rateLimit({
   },
 });
 
+const passkeyAuthLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Muitas tentativas com passkey. Tente novamente em 15 minutos." },
+});
+
 const registerLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
   max: 5,
@@ -241,6 +249,7 @@ module.exports = {
   publicContentLimiter,
   messageLimiter,
   authLimiter,
+  passkeyAuthLimiter,
   registerLimiter,
   extensionPairingLimiter,
   verificationEmailLimiter,
