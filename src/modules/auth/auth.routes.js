@@ -1,13 +1,16 @@
 const express = require('express');
 const router = express.Router();
 const authController = require("./auth.controller");
+const passkeyController = require("./passkey.controller");
 const userController = require("../users/user.controller");
 const { verifyToken } = require("../../shared/middleware/auth");
-const { authLimiter, registerLimiter, verificationEmailLimiter, passwordResetLimiter } = require("../../shared/middleware/security");
+const { authLimiter, passkeyAuthLimiter, registerLimiter, verificationEmailLimiter, passwordResetLimiter } = require("../../shared/middleware/security");
 const validate = require("../../shared/middleware/validate");
 const {
   registerSchema,
   loginSchema,
+  passkeyAuthenticationOptionsSchema,
+  passkeyCeremonySchema,
   resendVerificationEmailSchema,
   resetPasswordSchema,
   changeEmailSchema,
@@ -21,6 +24,12 @@ const {
 
 router.post('/register', registerLimiter, validate(registerSchema), authController.register);
 router.post('/login', authLimiter, validate(loginSchema), authController.login);
+router.post('/passkeys/authentication/options', passkeyAuthLimiter, validate(passkeyAuthenticationOptionsSchema), passkeyController.beginAuthentication);
+router.post('/passkeys/authentication/verify', passkeyAuthLimiter, validate(passkeyCeremonySchema), passkeyController.finishAuthentication);
+router.post('/passkeys/registration/options', verifyToken, passkeyController.beginRegistration);
+router.post('/passkeys/registration/verify', verifyToken, validate(passkeyCeremonySchema), passkeyController.finishRegistration);
+router.get('/passkeys', verifyToken, passkeyController.listPasskeys);
+router.delete('/passkeys/:passkeyId', verifyToken, passkeyController.removePasskey);
 router.post(
   '/resend-verification-email',
   verificationEmailLimiter,
