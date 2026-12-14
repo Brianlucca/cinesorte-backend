@@ -4,6 +4,8 @@ require("dotenv").config();
 const envSchema = z.object({
   PORT: z.string().default("3001"),
   FRONTEND_URL: z.string().url(),
+  WEBAUTHN_ORIGIN: z.preprocess((value) => value === "" ? undefined : value, z.string().url().optional()),
+  WEBAUTHN_RP_ID: z.preprocess((value) => value === "" ? undefined : value, z.string().min(1).optional()),
   FIREBASE_WEB_API_KEY: z.string().min(1),
   GOOGLE_CLIENT_ID: z.string().min(1).optional(),
   FIREBASE_DATABASE_URL: z.string().url().optional(),
