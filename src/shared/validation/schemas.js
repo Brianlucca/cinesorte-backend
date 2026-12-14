@@ -26,6 +26,16 @@ const loginSchema = z.object({
   turnstileToken: z.string().min(1, 'Verificação de segurança obrigatória.'),
 });
 
+const passkeyAuthenticationOptionsSchema = z.object({
+  email: z.string().email(),
+});
+
+const passkeyCeremonySchema = z.object({
+  challengeId: z.string().min(20).max(128),
+  response: z.record(z.string(), z.unknown()),
+  name: z.string().trim().min(1).max(60).optional(),
+});
+
 const resendVerificationEmailSchema = z.object({
   email: z.string().email(),
 });
@@ -206,6 +216,8 @@ const addGroupMembersSchema = z
 module.exports = {
   registerSchema,
   loginSchema,
+  passkeyAuthenticationOptionsSchema,
+  passkeyCeremonySchema,
   resendVerificationEmailSchema,
   resetPasswordSchema,
   changeEmailSchema,
